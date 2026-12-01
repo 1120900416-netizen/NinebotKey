@@ -125,6 +125,15 @@ struct ContentView: View {
                 Label("自动试所有 key1 候选", systemImage: "wand.and.rays")
             }
             .disabled(s.busy || !s.connected)
+            Button {
+                Task { await s.probeMatrix() }
+            } label: {
+                Label("Enc2 探测矩阵（key1 × dst 板地址）", systemImage: "square.grid.3x3")
+            }
+            .disabled(s.busy || !s.connected)
+            Text("矩阵会依次试 默认key1/车名/VIN × dst 0x04/0x21/0x20/0x00/0x16，约 40 秒。"
+                 + "全静默即可认定这车不走 Enc2。")
+                .font(.caption2).foregroundColor(.secondary)
             if !s.nameCandidates.isEmpty {
                 Text("候选：" + s.nameCandidates.joined(separator: " / "))
                     .font(.caption2).foregroundColor(.secondary)
