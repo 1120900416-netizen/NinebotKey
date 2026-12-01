@@ -235,20 +235,29 @@ final class NinebotSession: NSObject, ObservableObject {
     // MARK: - 协议
 
     /// ① PRE_COMM：拿 authParam + SN
-    func precomm(key1: String, advSNLen: Int?, timeout: TimeInterval = 12) async throws -> (Data, Data) {
+    /// - key1 留空 = 不给 key1（走默认常量分支，key 由 deriveKey(nil,nil) 得出）
+    /// - dst 默认 0x04；仪表/VCU 等不同板子地址可用矩阵测试
+    func precomm(key1: String, advSNLen: Int?, dst: UInt8 = 0x04,
+                 timeout: TimeInterval = 12, quiet: Bool = false) async throws -> (Data, Data) {
         crypto = V2Crypto()
         crypto.reset()
-        let key1Data = Data(key1.utf8.suffix(16))
+        let name = key1.trimmingCharacters(in: .whitespaces)
+        let key1Data: Data? = name.isEmpty ? nil : Data(name.utf8.suffix(16))
         crypto.setKey(key1Data, nil)
-        addLog("PRE_COMM key1=\"\(key1)\" (\(key1Data.count)B) key=\(Hex.of(Data(crypto.key)))")
-        try await send(Frame(src: 0x3E, dst: 0x04, cmd: 0x5B))
+        addLog("PRE_COMM key1=\"\(name.isEmpty ? "(空/默认)" : name)\" "
+               + "(\(key1Data?.count ?? 0)B) dst=\(Hex.byte(dst)) key=\(Hex.of(Data(crypto.key)))")
+        try await send(Frame(src: 0x3E, dst: dst, cmd: 0x5B))
         let f: Frame
         do {
             f = try await recv(timeout: timeout)
         } catch {
-            addLog("❌ 0x5B 无回包（key1=\"\(key1)\" 派生 key=\(Hex.of(Data(crypto.key)))）")
-            addLog("   两个可能：① key1 不对——把车上显示的蓝牙名手填进「设备名 key1」；"
-                   + "② 这车只认 V3Auth(Gen3)，不答 Enc2 的 0x5B。")
+            if !quiet {
+                addLog("❌ 0x5B 无回包（key1=\"\(name)\" dst=\(Hex.byte(dst)) "
+                       + "派生 key=\(Hex.of(Data(crypto.key)))）")
+                addLog("   三个可能：① key1 不对——留空试默认常量，或手填车上显示的蓝牙名；"
+                       + "② dst 不对——点下面「Enc2 探测矩阵」自动换板子地址；"
+                       + "③ 这车只认 V3Auth(Gen3)，不答 Enc2 的 0x5B。")
+            }
             throw error
         }
         guard f.cmd == 0x5B else { throw CryptoError.bad("期望 0x5B，收到 \(Hex.byte(f.cmd))") }
@@ -262,6 +271,45 @@ final class NinebotSession: NSObject, ObservableObject {
         snHex = Hex.of(rest)
         addLog("authParam=\(authParamHex)  SN=\(snHex)  (\(rest.count)B)")
         return (auth, rest)
+    }
+
+    /// 探测矩阵：key1 候选 × dst 板子地址，逐个发 0x5B，谁回包就锁定谁。
+    /// 目的：一次性回答"Enc2 到底通不通"，而不是一次只能试一个 key1。
+    func probeMatrix() async {
+        busy = true
+        defer { busy = false }
+
+        var key1s: [String] = []
+        for n in nameCandidates where !n.isEmpty {
+            if !key1s.contains(n) { key1s.append(n) }
+        }
+        for n in ["波音747", "388122501055117", ""] where !key1s.contains(n) {
+            key1s.append(n)
+        }
+        let dsts: [UInt8] = [0x04, 0x21, 0x20, 0x00, 0x16]
+        addLog("=== Enc2 探测矩阵：\(key1s.count) 个 key1 × \(dsts.count) 个 dst "
+               + "= \(key1s.count * dsts.count) 次，每次等 1.8s ===")
+        status = "探测中…"
+
+        for dst in dsts {
+            for name in key1s {
+                let label = name.isEmpty ? "(空/默认)" : name
+                do {
+                    let (auth, sn) = try await precomm(key1: name, advSNLen: nil,
+                                                       dst: dst, timeout: 1.8, quiet: true)
+                    addLog("✅✅ 命中！key1=\"\(label)\" dst=\(Hex.byte(dst))")
+                    addLog("    authParam=\(Hex.of(auth))  SN=\(Hex.of(sn))")
+                    deviceName = name.isEmpty ? deviceName : name
+                    status = "命中 key1=\(label) dst=\(Hex.byte(dst))"
+                    return
+                } catch {
+                    addLog("· key1=\"\(label)\" dst=\(Hex.byte(dst)) 静默")
+                }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+            }
+        }
+        addLog("=== 矩阵跑完，全部静默 → 这台车不走 Enc2 的 0x5B（V3Auth-only）===")
+        status = "Enc2 探测矩阵：全静默"
     }
 
     /// 依次用每个候选 key1 试 0x5B，返回第一个有回包的名字
